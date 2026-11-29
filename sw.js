@@ -1,5 +1,5 @@
 // Offline: soubory aplikace se berou ze sítě a při výpadku z cache.
-const CACHE = "akce-v9";
+const CACHE = "akce-v10";
 const SHELL = [
   "./",
   "./index.html",

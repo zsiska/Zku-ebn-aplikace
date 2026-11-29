@@ -86,6 +86,11 @@
     .space.low .bar i { background: var(--warn); } .space.full .bar i { background: var(--danger); }
     .space .msg { margin-top: 6px; }
     .fi .m.wait { color: var(--warn); }
+    .live { margin: 10px 0 0; font-size: 15px; line-height: 1.45; }
+    .live .t { color: var(--muted); font-variant-numeric: tabular-nums; }
+    .live .w { color: var(--warn); }
+    #log { margin: 8px 0; max-height: 220px; overflow: auto; font: 12px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; color: var(--muted);
+      background: var(--bg); border-radius: 8px; padding: 8px; }
     .step { display: flex; align-items: center; gap: 10px; font-size: 19px; font-weight: 700; margin: 22px 0 10px; }
     .card > .step:first-child, .card > .lead[hidden] + .step { margin-top: 0; }
     .lead + .step { margin-top: 14px; }
@@ -139,8 +144,14 @@
           <div class="step"><span class="num">3</span><span>Odešlete</span></div>
           <div id="total"></div>
           <div class="bar" id="totalBar" hidden><i></i></div>
+          <p class="live" id="live" hidden></p>
           <button class="primary big" id="send" type="button" style="margin-top:12px">Odeslat</button>
           <p class="tip warn" id="keepOpen" hidden>Počkejte, až se vše odešle. <b>Nezavírejte aplikaci a nezamykejte telefon.</b> Když vypadne internet, odesílání samo pokračuje.</p>
+          <details class="help" id="logBox" hidden>
+            <summary>Podrobnosti: co se děje</summary>
+            <pre id="log"></pre>
+            <button class="btn" id="copyLog" type="button">Zkopírovat záznam</button>
+          </details>
           <div class="tip warn" id="queueBox" hidden>
             <p style="margin:0 0 6px"><b id="queueHead"></b></p>
             <p style="margin:0" id="queueText"></p>
@@ -198,7 +209,7 @@
 
     <div class="foot">
       <p>Soubory jdou přímo na Disk Google organizátora. Aplikace je nikam jinam neposílá ani neukládá.</p>
-      <p>Verze 7.3 (web)</p>
+      <p id="ver">Verze 7.4 (web)</p>
     </div>
   </main>
 
@@ -209,7 +220,9 @@
       get(k, d) { try { return localStorage.getItem(k) ?? d; } catch (e) { return d; } },
       set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
     };
-    const CHUNK = 4 * 1024 * 1024; // násobek 256 KiB, jak vyžaduje Disk Google
+    // Velikost části se přizpůsobuje rychlosti připojení (vždy násobek 256 KiB, jak vyžaduje Disk Google).
+    const KIB256 = 256 * 1024, CH_MIN = KIB256, CH_MAX = 4 * 1024 * 1024;
+    let chunk = 1024 * 1024, bps = null;
     const URL_OK = /^https:\/\/script\.google\.com\/(a\/macros\/[^/]+\/|macros\/)s\/[\w-]+\/exec$/;
     const MAIL_OK = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
     const DEFAULT_URL = "https://script.google.com/macros/s/AKfycbxhrEpRDbGBEo4EbIc4sarxUFxF7pylh4srzUHj5LZ-Pudq5-ilsqU_7TUwV5n8WJmu/exec"; // vestavěná adresa skriptu; když je vyplněná, nikdo nemusí nic propojovat
@@ -282,8 +295,51 @@
     Object.entries(FIELDS).forEach(([id, k]) => $(id).addEventListener("input", () => { cfg[k] = $(id).value.trim(); if (k === "event" || k === "to") cfg.org = true; saveCfg(); renderCfg(); }));
     $("iAmOrg").addEventListener("click", () => { showOrg = true; renderCfg(); $("orgSec").scrollIntoView({ behavior: "smooth" }); });
 
+    // ── Co se právě děje: živý řádek a podrobný záznam ──
+    const LOG = [];
+    let act = null, ticker = null;
+    const hhmmss = () => new Date().toLocaleTimeString("cs-CZ");
+    const secs = (ms) => (ms / 1000).toFixed(1).replace(".", ",") + " s";
+    function logEv(t) {
+      LOG.push(hhmmss() + "  " + t);
+      if (LOG.length > 300) LOG.shift();
+      const pre = $("log");
+      pre.textContent = LOG.join("\n");
+      pre.scrollTop = pre.scrollHeight;
+    }
+    function setAct(text, waitMs, warn) {
+      act = { text, since: Date.now(), until: waitMs ? Date.now() + waitMs : 0, warn: !!warn };
+      renderLive();
+      if (!ticker) ticker = setInterval(renderLive, 1000);
+    }
+    function clearAct() { act = null; clearInterval(ticker); ticker = null; $("live").hidden = true; }
+    function renderLive() {
+      const l = $("live");
+      if (!act) { l.hidden = true; return; }
+      l.hidden = false;
+      const now = Date.now();
+      const tail = act.until ? "další pokus za " + Math.max(0, Math.ceil((act.until - now) / 1000)) + " s" : Math.floor((now - act.since) / 1000) + " s";
+      l.replaceChildren(el("span", act.text, act.warn ? "w" : null), el("span", " · " + tail, "t"));
+      const left = items.filter((it) => it.state !== "done").reduce((a, it) => a + it.file.size - it.sent, 0);
+      if (bps && left && !act.until) {
+        const sec = left / bps;
+        l.append(el("br"), el("span", "Zbývá asi " + (sec < 90 ? Math.max(10, Math.round(sec / 10) * 10) + " s" : Math.round(sec / 60) + " min") + " (" + size(left) + ")", "t"));
+      }
+    }
+
     async function call(q, timeout = 120000) {
-      const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), timeout);
+      const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), timeout), t0 = Date.now();
+      const what = q.a === "chunk" ? "část " + size(Math.floor(q.data.length * 3 / 4)) + " od " + size(q.start) : q.a + (q.name ? " " + q.name : "");
+      try {
+        const res = await call0(q, ctl);
+        logEv("✓ " + what + " (" + secs(Date.now() - t0) + ")" + (res.dup ? " – už odesláno dříve" : res.done ? " – soubor hotový" : res.next != null ? " – Disk má " + size(res.next) : ""));
+        return res;
+      } catch (e) {
+        logEv("✗ " + what + " (" + secs(Date.now() - t0) + "): " + e.message);
+        throw e;
+      } finally { clearTimeout(t); }
+    }
+    async function call0(q, ctl) {
       try {
         const res = await fetch(scriptUrl(), { method: "POST", body: JSON.stringify(q), headers: { "Content-Type": "text/plain;charset=utf-8" }, signal: ctl.signal });
         if (!res.ok) { const e = new Error("Server odpověděl chybou " + res.status + "."); e.retry = true; throw e; }
@@ -291,9 +347,9 @@
         if (!j.ok) { const e = new Error(j.error || "Neznámá chyba."); e.retry = !!j.retry; e.full = !!j.full; throw e; }
         return j;
       } catch (e) {
-        if (e.retry === undefined) { const n = new Error(e.name === "AbortError" ? "Vypršel čas spojení." : "Spojení se nezdařilo."); n.retry = true; throw n; }
+        if (e.retry === undefined) { const n = new Error(e.name === "AbortError" ? "Vypršel čas spojení." : "Spojení se nezdařilo."); n.retry = true; n.timeout = e.name === "AbortError"; throw n; }
         throw e;
-      } finally { clearTimeout(t); }
+      }
     }
 
     $("test").addEventListener("click", async () => {
@@ -411,7 +467,7 @@
       const all = items.reduce((a, it) => a + it.file.size, 0), sent = items.reduce((a, it) => a + it.sent, 0);
       const foto = items.filter((i) => i.kind === "foto").length, vid = items.length - foto;
       const what = [foto ? pl(foto, "fotka", "fotky", "fotek") : "", vid ? pl(vid, "video", "videa", "videí") : ""].filter(Boolean).join(" a ");
-      $("total").textContent = busy ? "Odesílám… " + Math.round(100 * sent / (all || 1)) + " %" : "Vybráno: " + what + " (" + size(all) + ")";
+      $("total").textContent = busy ? "Odesláno " + Math.round(100 * sent / (all || 1)) + " % (" + size(sent) + " z " + size(all) + ")" : "Vybráno: " + what + " (" + size(all) + ")";
       $("totalBar").hidden = !busy;
       $("totalBar").firstElementChild.style.width = (all ? 100 * sent / all : 0) + "%";
       $("send").hidden = busy || !items.some((it) => it.state === "wait" || it.state === "error");
@@ -449,33 +505,44 @@
       for (let n = 0; ; n++) {
         try { const r = await fn(); it.err = ""; return r; } catch (e) {
           if (!e.retry || n >= 8) throw e;
+          const wait = Math.min(30000, 2000 * Math.pow(2, n));
           it.err = "Spojení vypadlo, zkouším znovu…"; renderFiles();
-          await sleep(Math.min(30000, 2000 * Math.pow(2, n)));
+          setAct((e.timeout ? "Pomalé spojení, odpověď nepřišla včas." : "Výpadek spojení (" + e.message + ").") + " Pokus " + (n + 2) + " z 10", wait, true);
+          await sleep(wait);
           while (document.hidden) await sleep(1000);
         }
       }
     }
-    async function upload(it) {
+    async function upload(it, idx, count) {
       it.state = "up"; it.err = ""; renderFiles();
+      const who = "Soubor " + idx + " z " + count + " (" + it.file.name + ")";
       for (let restart = 0; ; restart++) {
         try {
           if (!it.session) {
             it.sent = 0;
+            setAct(who + ": připravuji místo na Disku Google…");
             const st = await patient(() => call({ a: "start", name: it.file.name, mime: mimeOf(it.file), size: it.file.size, akce: cfg.event, od: cfg.name, to: cfg.to }), it);
             if (st.dup) { it.id = st.id; it.dup = true; it.mailed = true; it.sent = it.file.size; it.state = "done"; renderFiles(); return; }
             it.session = st.session;
           }
           while (true) {
-            const end = Math.min(it.sent + CHUNK, it.file.size);
+            const end = Math.min(it.sent + chunk, it.file.size), len = end - it.sent;
             let r;
             try {
               const data = await b64(it.file.slice(it.sent, end));
-              r = await call({ a: "chunk", session: it.session, start: it.sent, total: it.file.size, data });
+              setAct(who + ": posílám " + size(len) + (it.file.size > len ? " (" + Math.round(100 * it.sent / it.file.size) + " % hotovo)" : ""));
+              const t0 = Date.now();
+              r = await call({ a: "chunk", session: it.session, start: it.sent, total: it.file.size, data }, Math.max(60000, len / 20000 * 1000));
+              const dt = (Date.now() - t0) / 1000, rate = len / Math.max(dt, 0.2);
+              bps = bps ? 0.6 * bps + 0.4 * rate : rate;
+              if (dt < 5 && chunk < CH_MAX) chunk *= 2; else if (dt > 15 && chunk > CH_MIN) chunk /= 2;
               it.err = "";
             } catch (e) {
               if (!e.retry) throw e;
+              if (chunk > CH_MIN) { chunk /= 2; logEv("Slabé spojení: menší části po " + size(chunk)); }
               // Část mohla dorazit, i když odpověď ne: zjistit od Disku, kde pokračovat.
               await sleep(1500);
+              setAct(who + ": ověřuji, co už Disk přijal…");
               r = await patient(() => call({ a: "status", session: it.session, total: it.file.size }), it);
             }
             if (r.done) { it.id = r.id; it.sent = it.file.size; it.state = "done"; if (space && space.free != null) space.free = Math.max(0, space.free - it.file.size); renderFiles(); return; }
@@ -497,11 +564,16 @@
       renderFiles();
       // Nejdřív menší soubory: když je místa málo, vejde se jich víc.
       const todo = items.filter((it) => it.state !== "done").sort((a, b) => a.file.size - b.file.size);
+      $("logBox").hidden = false;
+      logEv("Začínám: " + pl(todo.length, "soubor", "soubory", "souborů") + ", " + size(todo.reduce((a, it) => a + it.file.size - it.sent, 0)) + " · " + $("ver").textContent);
+      let idx = 0;
       for (const it of todo) {
-        try { await upload(it); }
+        idx++;
+        try { await upload(it, idx, todo.length); }
         catch (e) {
           if (e.full) { it.state = "queue"; if (space) space.free = 0; }
-          else { it.state = "error"; it.err = "Neodesláno"; }
+          else { it.state = "error"; it.err = "Neodesláno: " + e.message; }
+          logEv("Soubor " + it.file.name + ": " + (e.full ? "čeká na místo" : "neodeslán – " + e.message));
           renderFiles();
         }
       }
@@ -509,7 +581,7 @@
       const queued = items.filter((it) => it.state === "queue"), dups = items.filter((it) => it.dup);
       const m = $("sendMsg");
       if (done.length) {
-        m.textContent = "Posílám e-mail příjemci…";
+        setAct("Posílám e-mail příjemci…");
         try {
           const r = await patient(() => call({ a: "finish", to: cfg.to, od: cfg.name, akce: cfg.event, files: done.map((it) => ({ id: it.id })) }), {});
           done.forEach((it) => { it.mailed = true; });
@@ -534,6 +606,8 @@
           " Zkontrolujte, že máte internet, a klepněte na Zkusit znovu.";
       }
       busy = false;
+      clearAct();
+      logEv("Konec: odesláno " + done.length + ", ve frontě " + queued.length + ", chyb " + failed.length);
       $("keepOpen").hidden = true;
       $("afterRow").hidden = false;
       $("retry").hidden = !failed.length;
@@ -576,6 +650,12 @@
     }
     $("queueStop").addEventListener("click", () => { stopWaiting(); items.forEach((it) => { if (it.state === "queue") it.state = "wait"; }); renderFiles(); });
     $("send").addEventListener("click", sendAll);
+    $("copyLog").addEventListener("click", async () => {
+      const t = "Foto iX – záznam\n" + navigator.userAgent + "\n\n" + LOG.join("\n");
+      try { await navigator.clipboard.writeText(t); $("copyLog").textContent = "Zkopírováno"; }
+      catch (e) { $("copyLog").textContent = "Nelze zkopírovat"; }
+      setTimeout(() => { $("copyLog").textContent = "Zkopírovat záznam"; }, 2000);
+    });
     $("retry").addEventListener("click", () => { items.forEach((it) => { if (it.state === "error") { it.state = "wait"; it.err = ""; } }); sendAll(); });
     $("clear").addEventListener("click", () => { items = items.filter((it) => it.state !== "done"); if (!waiting) loadSpace(); $("afterRow").hidden = true; $("doneBox").hidden = true; $("sendMsg").textContent = ""; renderFiles(); $("pick").click(); });
     window.addEventListener("beforeunload", (e) => { if (busy) { e.preventDefault(); e.returnValue = ""; } });
