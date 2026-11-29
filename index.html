@@ -209,7 +209,7 @@
 
     <div class="foot">
       <p>Soubory jdou přímo na Disk Google organizátora. Aplikace je nikam jinam neposílá ani neukládá.</p>
-      <p id="ver">Verze 7.4 (web)</p>
+      <p id="ver">Verze 7.5 (web)</p>
     </div>
   </main>
 
@@ -257,6 +257,7 @@
       history.replaceState(null, "", location.pathname + location.search);
     })();
 
+    let serverDown = false;
     let showOrg = false, space = null, waiting = false, pollTimer = null;
     // Volné místo na Disku: co zbývá po odečtení toho, co tento telefon právě posílá
     function renderSpace() {
@@ -363,7 +364,7 @@
         m.textContent = "Spojení funguje. Soubory se ukládají na Disk účtu " + j.owner + "." + (j.free != null ? " Volné místo: " + size(j.free) + "." : " Pro ukazatel volného místa a kontrolu duplicit vložte na script.google.com novou verzi skriptu.") + (j.pevnyPrijemce ? " Příjemce je pevně nastavený ve skriptu." : "");
       } catch (e) {
         m.className = "msg bad";
-        m.textContent = "Spojení nefunguje. Nejčastější příčina: v nasazení skriptu je přístup „Kdokoli s účtem Google“ místo „Kdokoli“. Opravíte to v Nasadit → Spravovat nasazení → tužka → Kdo má přístup: Kdokoli → Nasadit.";
+        m.textContent = "Spojení nefunguje. Otevřete adresu skriptu v prohlížeči: má se ukázat „skript běží“. Když ne, zkontrolujte v Nasadit → Spravovat nasazení, že nasazení existuje a má stejnou adresu, a že má Provést jako: Já a Kdo má přístup: Kdokoli.";
       }
     });
 
@@ -501,9 +502,19 @@
         r.readAsDataURL(blob);
       });
     }
+    let quickFails = 0;
     async function patient(fn, it) { // opakuje dočasně neúspěšné požadavky s rostoucí pauzou
       for (let n = 0; ; n++) {
-        try { const r = await fn(); it.err = ""; return r; } catch (e) {
+        const t0 = Date.now();
+        try { const r = await fn(); it.err = ""; quickFails = 0; return r; } catch (e) {
+          // Okamžité odmítnutí při zapnutém internetu: problém je na serveru skriptu, ne v signálu.
+          if (e.retry && !e.timeout && navigator.onLine !== false && Date.now() - t0 < 2500) quickFails++; else quickFails = 0;
+          if (quickFails >= 3) {
+            logEv("Server skriptu opakovaně okamžitě odmítá spojení – chyba nastavení u organizátora, ne signál.");
+            const x = new Error("Server Foto iX teď soubory nepřijímá. Chyba není ve vašem telefonu: dejte vědět organizátorovi a zkuste to později.");
+            x.server = true; quickFails = 0;
+            throw x;
+          }
           if (!e.retry || n >= 8) throw e;
           const wait = Math.min(30000, 2000 * Math.pow(2, n));
           it.err = "Spojení vypadlo, zkouším znovu…"; renderFiles();
@@ -569,15 +580,18 @@
       let idx = 0;
       for (const it of todo) {
         idx++;
+        if (it.state === "error") continue;
         try { await upload(it, idx, todo.length); }
         catch (e) {
           if (e.full) { it.state = "queue"; if (space) space.free = 0; }
           else { it.state = "error"; it.err = "Neodesláno: " + e.message; }
+          if (e.server) { items.forEach((x) => { if (x.state === "wait") { x.state = "error"; x.err = "Neodesláno"; } }); serverDown = true; }
           logEv("Soubor " + it.file.name + ": " + (e.full ? "čeká na místo" : "neodeslán – " + e.message));
           renderFiles();
         }
       }
       const done = items.filter((it) => it.state === "done" && !it.mailed), failed = items.filter((it) => it.state === "error");
+      const down = serverDown; serverDown = false;
       const queued = items.filter((it) => it.state === "queue"), dups = items.filter((it) => it.dup);
       const m = $("sendMsg");
       if (done.length) {
@@ -603,7 +617,8 @@
       if (failed.length) {
         m.className = "msg bad";
         m.textContent = (done.length ? pl(failed.length, "soubor se nepodařilo", "soubory se nepodařilo", "souborů se nepodařilo") + " odeslat." : "Nepodařilo se nic odeslat.") +
-          " Zkontrolujte, že máte internet, a klepněte na Zkusit znovu.";
+          (down ? " Chyba není ve vašem telefonu: server pro ukládání teď nefunguje. Dejte vědět organizátorovi a zkuste to později (Zkusit znovu)."
+            : " Zkontrolujte, že máte internet, a klepněte na Zkusit znovu.");
       }
       busy = false;
       clearAct();
